@@ -3,11 +3,9 @@ import numpy as np
 import dolfinx
 import dolfinx.fem.petsc
 import ufl
-import dolfin_dg
 from mpi4py import MPI
 from petsc4py import PETSc
 import enum
-import febug
 
 import tb.utils
 import tb.stokes
@@ -125,36 +123,35 @@ def run_model(p, formulator_class, case, n_ele, write_solution):
     J_T = ufl.derivative(F_T, T)
 
     # Picard forms and solvers
-    F, J, F_T, J_T = map(dolfinx.fem.form, (F, J, F_T, J_T))
     u_bcs = formulator.create_bcs(formulator.function_space)
 
-    # Ghost updates are handled by the NonlinearPDE_SNESProblem class
-    problem_stokes = tb.utils.NonlinearPDE_SNESProblem(F, J, U, u_bcs)
-    solver_stokes = tb.utils.create_snes(
-        problem_stokes, F, J, max_it=1, extra_opts=extra_opts)
-
-    problem_T = tb.utils.NonlinearPDE_SNESProblem(F_T, J_T, T, T_bc)
-    solver_T = tb.utils.create_snes(problem_T, F_T, J_T, max_it=1)
+    # Ghost updates are handled by dolfinx.fem.petsc.NonlinearProblem
+    problem_stokes = tb.utils.create_nonlinear_problem(
+        F, U, J, u_bcs, petsc_options_prefix="tb_stokes_", max_it=1,
+        extra_opts=extra_opts)
+    problem_T = tb.utils.create_nonlinear_problem(
+        F_T, T, J_T, T_bc, petsc_options_prefix="tb_heat_", max_it=1)
 
     # -- Solve the picard system
     Tmid.x.array[:] = T.x.array
-    solver_stokes.solve(None, U.vector)
+    problem_stokes.solve()
     Umid.x.array[:] = U.x.array
 
-    solver_T.solve(None, T.vector)
+    problem_T.solve()
     T_n = formulator_heat.create_soln_var()
     T_n.x.array[:] = Tmid.x.array
 
     for j in range(max_it := 100):
         Tmid.x.array[:] = 0.5 * (T.x.array + T_n.x.array)
         U_n.x.array[:] = U.x.array[:]
-        solver_stokes.solve(None, U.vector)
+        problem_stokes.solve()
         Umid.x.array[:] = 0.5 * (U.x.array + U_n.x.array)
 
         T_n.x.array[:] = T.x.array
-        solver_T.solve(None, T.vector)
+        problem_T.solve()
 
-        rel_diff = (T.vector - T_n.vector).norm() / T_n.vector.norm()
+        rel_diff = (T.x.petsc_vec - T_n.x.petsc_vec).norm() \
+            / T_n.x.petsc_vec.norm()
         PETSc.Sys.Print(
             f"Picard it: {j+1}, ‖Tₙ₊₁ − Tₙ‖₂ / ‖Tₙ‖₂ = {rel_diff:.3e}")
         if rel_diff < 1e-6:
@@ -177,7 +174,7 @@ def run_model(p, formulator_class, case, n_ele, write_solution):
 
     def assemble_scalar_form(functional):
         err = mesh.comm.allreduce(
-            dolfinx.fem.assemble.assemble_scalar(
+            dolfinx.fem.assemble_scalar(
                 dolfinx.fem.form(functional)), op=MPI.SUM)
         return err
 
@@ -192,7 +189,7 @@ def run_model(p, formulator_class, case, n_ele, write_solution):
 
     ff = dolfinx.mesh.meshtags(
         mesh, mesh.topology.dim-1, facet_indices[asort], facet_values[asort])
-    ds = ufl.Measure("ds", subdomain_data=ff)
+    ds = ufl.Measure("ds", domain=mesh, subdomain_data=ff)
 
     Nu_numerator = assemble_scalar_form(-ufl.dot(ufl.grad(T), n) * ds(TOP))
     Nu_denominator = assemble_scalar_form(T * ds(BOTTOM))
@@ -235,12 +232,14 @@ def run_model(p, formulator_class, case, n_ele, write_solution):
                 MPI.COMM_WORLD, velocity_file, [u_output]) as fi:
             fi.write(0.0)
 
-        viscosity_output = dolfinx.fem.Function(dolfinx.fem.FunctionSpace(
+        viscosity_output = dolfinx.fem.Function(dolfinx.fem.functionspace(
             mesh, ("DG", p-2)), name="mu")
-        mu_output = cases[case]["mu"](T, u)
+        # Isoviscous cases simplify to a UFL literal without a mesh. Multiply
+        # by a unit constant such that the expression is defined on the mesh.
+        mu_output = dolfinx.fem.Constant(mesh, 1.0) * cases[case]["mu"](T, u)
         viscosity_output.interpolate(dolfinx.fem.Expression(
             mu_output,
-            viscosity_output.function_space.element.interpolation_points(),
+            viscosity_output.function_space.element.interpolation_points,
             comm=mesh.comm))
         viscosity_file = output_dir / (finame_prefix + "_viscosity.bp")
         with dolfinx.io.VTXWriter(
@@ -251,8 +250,8 @@ def run_model(p, formulator_class, case, n_ele, write_solution):
             import adios4dolfinx
             aout = pathlib.Path("./checkpoints/")
             def write_function(f, filename):
-                adios4dolfinx.write_mesh(mesh, filename)
-                adios4dolfinx.write_function(f, filename)
+                adios4dolfinx.write_mesh(filename, mesh)
+                adios4dolfinx.write_function(filename, f)
             write_function(u_output, aout / (finame_prefix + "_velocity.bp"))
             write_function(T, aout / (finame_prefix + "_temperature.bp"))
             write_function(viscosity_output,

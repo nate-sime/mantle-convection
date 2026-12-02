@@ -26,16 +26,16 @@ for case in cases:
     prefix = f"{case}_{formulation}_p{p}_n{n_ele}"
     finame = pathlib.Path(f"../checkpoints")
     mesh = adios4dolfinx.read_mesh(
-        MPI.COMM_WORLD, finame / (prefix + "_velocity.bp"), "bp4",
+        finame / (prefix + "_velocity.bp"), MPI.COMM_WORLD, "BP4",
         dolfinx.mesh.GhostMode.none)
-    u = dolfinx.fem.Function(dolfinx.fem.FunctionSpace(mesh, ("DG", p - 1, (2, ))))
-    adios4dolfinx.read_function(u, finame / (prefix + "_velocity.bp"), "bp4")
+    u = dolfinx.fem.Function(dolfinx.fem.functionspace(mesh, ("DG", p - 1, (2, ))))
+    adios4dolfinx.read_function(finame / (prefix + "_velocity.bp"), u, "BP4", name="u")
 
-    T = dolfinx.fem.Function(dolfinx.fem.FunctionSpace(mesh, ("CG", p)))
-    adios4dolfinx.read_function(T, finame / (prefix + "_temperature.bp"), "bp4")
+    T = dolfinx.fem.Function(dolfinx.fem.functionspace(mesh, ("Lagrange", p)))
+    adios4dolfinx.read_function(finame / (prefix + "_temperature.bp"), T, "BP4", name="T")
 
-    mu = dolfinx.fem.Function(dolfinx.fem.FunctionSpace(mesh, ("DG", p - 2)))
-    adios4dolfinx.read_function(mu, finame / (prefix + "_viscosity.bp"), "bp4")
+    mu = dolfinx.fem.Function(dolfinx.fem.functionspace(mesh, ("DG", p - 2)))
+    adios4dolfinx.read_function(finame / (prefix + "_viscosity.bp"), mu, "BP4", name="mu")
 
     # Find cells
     bb_tree = dolfinx.geometry.bb_tree(mesh, mesh.topology.dim)

@@ -1,6 +1,12 @@
 # Computational geophysics examples with [DOLFINx](https://github.com/FEniCS/dolfinx)
 
-All examples are written to be compatible with DOLFINx `v0.7.0`.
+All examples are written to be compatible with DOLFINx `v0.11.0`. For
+example, using the `dolfinx/dolfinx:v0.11.0` docker image, the additional
+Python dependencies may be installed with
+
+```bash
+pip install geomdl pandas adios4dolfinx
+```
 
 | Example                                           | Image                                                                                                                                                              |
 |---------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------|

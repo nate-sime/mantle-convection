@@ -19,6 +19,15 @@ sz_data = model.SZData()
 Labels = model.Labels
 
 
+def all_cells(mesh: dolfinx.mesh.Mesh) -> np.ndarray:
+    """
+    Indices of all cells, owned and ghosted, on this process.
+    """
+    cell_imap = mesh.topology.index_map(mesh.topology.dim)
+    return np.arange(cell_imap.size_local + cell_imap.num_ghosts,
+                     dtype=np.int32)
+
+
 def populate_dg0_marker(marker: dolfinx.fem.Function,
                         cell_tags: dolfinx.mesh.MeshTags):
     """
@@ -35,10 +44,11 @@ def populate_dg0_marker(marker: dolfinx.fem.Function,
     unique_values = np.unique(cell_tags.values)
     c = dolfinx.fem.Constant(marker.function_space.mesh, 0.0)
     c_expr = dolfinx.fem.Expression(
-        c, marker.function_space.element.interpolation_points())
+        c, marker.function_space.element.interpolation_points)
     for val in unique_values:
         c.value = float(val)
-        marker.interpolate(c_expr, cell_tags.indices[cell_tags.values == val])
+        marker.interpolate(
+            c_expr, cells0=cell_tags.indices[cell_tags.values == val])
     marker.x.scatter_forward()
     return marker
 
@@ -76,12 +86,16 @@ def solve_slab_problem(
         mesh = fi.read_mesh(
             name="zone", ghost_mode=dolfinx.mesh.GhostMode.none)
         mesh.topology.create_connectivity(mesh.topology.dim - 1, 0)
+        mesh.topology.create_connectivity(
+            mesh.topology.dim - 1, mesh.topology.dim)
         facet_tags = fi.read_meshtags(mesh, name="zone_facets")
         cell_tags = fi.read_meshtags(mesh, name="zone_cells")
 
         wedge_mesh = fi.read_mesh(
             name="wedgeplate", ghost_mode=dolfinx.mesh.GhostMode.none)
         wedge_mesh.topology.create_connectivity(wedge_mesh.topology.dim - 1, 0)
+        wedge_mesh.topology.create_connectivity(
+            wedge_mesh.topology.dim - 1, wedge_mesh.topology.dim)
         wedge_facet_tags = fi.read_meshtags(
             wedge_mesh, name="wedgeplate_facets")
         wedge_cell_tags = fi.read_meshtags(
@@ -90,6 +104,8 @@ def solve_slab_problem(
         slab_mesh = fi.read_mesh(
             name="slab", ghost_mode=dolfinx.mesh.GhostMode.none)
         slab_mesh.topology.create_connectivity(slab_mesh.topology.dim - 1, 0)
+        slab_mesh.topology.create_connectivity(
+            slab_mesh.topology.dim - 1, slab_mesh.topology.dim)
         slab_facet_tags = fi.read_meshtags(slab_mesh, name="slab_facets")
 
     # Set up the Stokes and Heat problems in the full zone and its subdomains
@@ -128,43 +144,35 @@ def solve_slab_problem(
     uh_wedge.name = "u"
 
     # Interpolation data to transfer the velocity on wedge/slab to the full mesh
-    V_full = dolfinx.fem.FunctionSpace(
+    V_full = dolfinx.fem.functionspace(
         mesh, ("DG", p_order, (mesh.geometry.dim,)))
     uh_full = dolfinx.fem.Function(V_full, name="u_full")
 
     wedge_cells = cell_tags.indices[np.isin(cell_tags.values, (Labels.wedge, Labels.plate))]
-    uh_wedge2full_interp_data = \
-        dolfinx.fem.create_nonmatching_meshes_interpolation_data(
-            uh_full.function_space.mesh.geometry,
-            uh_full.function_space.element,
-            uh_wedge.function_space.mesh._cpp_object, wedge_cells)
+    uh_wedge2full_interp_data = dolfinx.fem.create_interpolation_data(
+        uh_full.function_space, uh_wedge.function_space, wedge_cells)
 
     slab_cells = cell_tags.indices[cell_tags.values == Labels.slab]
-    uh_slab2full_interp_data = \
-        dolfinx.fem.create_nonmatching_meshes_interpolation_data(
-            uh_full.function_space.mesh.geometry,
-            uh_full.function_space.element,
-            uh_slab.function_space.mesh._cpp_object, slab_cells)
+    uh_slab2full_interp_data = dolfinx.fem.create_interpolation_data(
+        uh_full.function_space, uh_slab.function_space, slab_cells)
 
     # Interpolation data to transfer the full zone temperature to the wedge mesh
-    S_wedge = dolfinx.fem.FunctionSpace(wedge_mesh, ("CG", p_order))
+    S_wedge = dolfinx.fem.functionspace(wedge_mesh, ("Lagrange", p_order))
     Th_wedge = dolfinx.fem.Function(S_wedge, name="T_wedge")
-    Th_full2wedge_interp_data = \
-        dolfinx.fem.create_nonmatching_meshes_interpolation_data(
-            Th_wedge.function_space.mesh._cpp_object,
-            Th_wedge.function_space.element,
-            Th.function_space.mesh._cpp_object)
-    Th_wedge.interpolate(Th, nmm_interpolation_data=Th_full2wedge_interp_data)
+    wedge_mesh_cells = all_cells(wedge_mesh)
+    Th_full2wedge_interp_data = dolfinx.fem.create_interpolation_data(
+        Th_wedge.function_space, Th.function_space, wedge_mesh_cells)
+    Th_wedge.interpolate_nonmatching(
+        Th, wedge_mesh_cells, Th_full2wedge_interp_data)
     Th_wedge.x.scatter_forward()
 
-    S_slab = dolfinx.fem.FunctionSpace(slab_mesh, ("CG", p_order))
+    S_slab = dolfinx.fem.functionspace(slab_mesh, ("Lagrange", p_order))
     Th_slab = dolfinx.fem.Function(S_slab, name="T_slab")
-    Th_full2slab_interp_data = \
-        dolfinx.fem.create_nonmatching_meshes_interpolation_data(
-            Th_slab.function_space.mesh._cpp_object,
-            Th_slab.function_space.element,
-            Th.function_space.mesh._cpp_object)
-    Th_slab.interpolate(Th, nmm_interpolation_data=Th_full2slab_interp_data)
+    slab_mesh_cells = all_cells(slab_mesh)
+    Th_full2slab_interp_data = dolfinx.fem.create_interpolation_data(
+        Th_slab.function_space, Th.function_space, slab_mesh_cells)
+    Th_slab.interpolate_nonmatching(
+        Th, slab_mesh_cells, Th_full2slab_interp_data)
     Th_slab.x.scatter_forward()
 
     # Initialise the solvers generating underlying matrices, vectors and KSPs.
@@ -211,7 +219,7 @@ def solve_slab_problem(
     # Design a viscosity that is discontinuous across the wedge-plate boundary
     eta_wedge_is_linear = True
     eta_wedge_marker = dolfinx.fem.Function(
-        dolfinx.fem.FunctionSpace(wedge_mesh, ("DG", 0)))
+        dolfinx.fem.functionspace(wedge_mesh, ("DG", 0)))
     populate_dg0_marker(eta_wedge_marker, wedge_cell_tags)
     in_plate = ufl.lt(abs(eta_wedge_marker - Labels.plate), 0.1)
     def eta_wedge(u, T):
@@ -230,11 +238,10 @@ def solve_slab_problem(
     if Th0_mesh0 is not None:
         Th0 = dolfinx.fem.Function(heat_problem.S)
         if all_domains_overlap:
-            nmm_data = dolfinx.fem.create_nonmatching_meshes_interpolation_data(
-                Th0.function_space.mesh._cpp_object,
-                Th0.function_space.element,
-                Th0_mesh0.function_space.mesh._cpp_object)
-            Th0.interpolate(Th0_mesh0, nmm_interpolation_data=nmm_data)
+            mesh_cells = all_cells(mesh)
+            nmm_data = dolfinx.fem.create_interpolation_data(
+                Th0.function_space, Th0_mesh0.function_space, mesh_cells)
+            Th0.interpolate_nonmatching(Th0_mesh0, mesh_cells, nmm_data)
         else:
             interpolation_utils.nonmatching_interpolate(Th0_mesh0, Th0)
         Th0.x.scatter_forward()
@@ -251,7 +258,7 @@ def solve_slab_problem(
     if tdim == 2:
         gkb_wedge_flow_ = lambda x: model.gkb_wedge_flow(
             x, sz_data.plate_thickness)
-        uh_full.interpolate(gkb_wedge_flow_, cells=wedge_cells)
+        uh_full.interpolate(gkb_wedge_flow_, cells0=wedge_cells)
         uh_full.x.scatter_forward()
         uh_wedge.interpolate(gkb_wedge_flow_)
         uh_wedge.x.scatter_forward()
@@ -261,8 +268,7 @@ def solve_slab_problem(
 
     # Compare temperature difference between Picard iterations
     Th0 = dolfinx.fem.Function(Th.function_space)
-    Th0.vector.array = Th.vector.array_r
-    Th0.x.scatter_forward()
+    Th0.x.array[:] = Th.x.array
 
     for picard_it in range(max_picard_its := 25):
         # Solve Stokes and interpolate velocity approximation into full geometry
@@ -270,17 +276,15 @@ def solve_slab_problem(
             print0("Solving wedge problem")
             stokes_problem_wedge.assemble_stokes_system()
             stokes_problem_wedge.solve_stokes_system(uh_wedge)
-            uh_full.interpolate(
-                uh_wedge, cells=wedge_cells,
-                nmm_interpolation_data=uh_wedge2full_interp_data)
+            uh_full.interpolate_nonmatching(
+                uh_wedge, wedge_cells, uh_wedge2full_interp_data)
 
         if (not eta_slab_is_linear) or (picard_it == 0):
             print0("Solving slab problem")
             stokes_problem_slab.assemble_stokes_system()
             stokes_problem_slab.solve_stokes_system(uh_slab)
-            uh_full.interpolate(
-                uh_slab, cells=slab_cells,
-                nmm_interpolation_data=uh_slab2full_interp_data)
+            uh_full.interpolate_nonmatching(
+                uh_slab, slab_cells, uh_slab2full_interp_data)
         uh_full.x.scatter_forward()
 
         # Solve temperature
@@ -289,8 +293,9 @@ def solve_slab_problem(
         heat_problem.solve_temperature_system(Th)
 
         # Check convergence
-        Th_l2 = Th.vector.norm(PETSc.NormType.NORM_2)
-        T_diff = (Th.vector - Th0.vector).norm(PETSc.NormType.NORM_2) / Th_l2
+        Th_l2 = Th.x.petsc_vec.norm(PETSc.NormType.NORM_2)
+        T_diff = (Th.x.petsc_vec - Th0.x.petsc_vec).norm(
+            PETSc.NormType.NORM_2) / Th_l2
         print0(f"Picard it {picard_it: {int(np.ceil(np.log10(max_picard_its)))}d}:"
                f" T_diff = {T_diff:.3e}")
 
@@ -298,12 +303,13 @@ def solve_slab_problem(
             break
 
         # Interpolate temperature approximation into wedge geometry
-        Th_wedge.interpolate(Th, nmm_interpolation_data=Th_full2wedge_interp_data)
+        Th_wedge.interpolate_nonmatching(
+            Th, wedge_mesh_cells, Th_full2wedge_interp_data)
         Th_wedge.x.scatter_forward()
-        Th_slab.interpolate(Th, nmm_interpolation_data=Th_full2slab_interp_data)
+        Th_slab.interpolate_nonmatching(
+            Th, slab_mesh_cells, Th_full2slab_interp_data)
         Th_slab.x.scatter_forward()
-        Th0.vector.array = Th.vector.array_r
-        Th0.x.scatter_forward()
+        Th0.x.array[:] = Th.x.array
 
     T_data = (Th, Th_slab, Th_wedge)
     u_data = (uh_full, uh_slab, uh_wedge)
@@ -349,11 +355,10 @@ def xdmf_interpolator(u):
     Interpolated function
     """
     mesh = u.function_space.mesh
-    mesh_p = mesh.ufl_domain().ufl_coordinate_element().degree()
-    mesh_fam = mesh.ufl_domain().ufl_coordinate_element().family()
+    mesh_p = mesh.ufl_domain().ufl_coordinate_element().embedded_superdegree
 
-    u_mesh = dolfinx.fem.Function(dolfinx.fem.FunctionSpace(
-        mesh, (mesh_fam, mesh_p, u.ufl_shape)))
+    u_mesh = dolfinx.fem.Function(dolfinx.fem.functionspace(
+        mesh, ("Lagrange", mesh_p, u.ufl_shape)))
     u_mesh.interpolate(u)
     u_mesh.x.scatter_forward()
     return u_mesh

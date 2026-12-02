@@ -1,5 +1,6 @@
 import numpy as np
 import ufl
+import basix.ufl
 import dolfinx
 
 import tb
@@ -8,13 +9,14 @@ import tb.utils
 
 class TaylorHood(tb.AbstractFormulation):
     def __init__(self, mesh, p):
-        W = dolfinx.fem.FunctionSpace(
-            mesh, ufl.MixedElement(self.ufl_element(mesh, p)))
+        W = dolfinx.fem.functionspace(
+            mesh, basix.ufl.mixed_element(self.ufl_element(mesh, p)))
         self.W = W
 
     def ufl_element(self, mesh, p):
-        Ve_vec = ufl.VectorElement("CG", mesh.ufl_cell(), p)
-        Qe = ufl.FiniteElement("CG", mesh.ufl_cell(), p - 1)
+        Ve_vec = basix.ufl.element(
+            "Lagrange", mesh.basix_cell(), p, shape=(mesh.geometry.dim,))
+        Qe = basix.ufl.element("Lagrange", mesh.basix_cell(), p - 1)
         return [Ve_vec, Qe]
 
     @property
@@ -80,10 +82,10 @@ class C0_SIPG(tb.AbstractFormulation):
 
     def __init__(self, mesh, p):
         self.p = p
-        self.V = dolfinx.fem.FunctionSpace(mesh, self.ufl_element(mesh, p))
+        self.V = dolfinx.fem.functionspace(mesh, self.ufl_element(mesh, p))
 
     def ufl_element(self, mesh, p):
-        return ufl.FiniteElement("CG", mesh.ufl_cell(), p)
+        return basix.ufl.element("Lagrange", mesh.basix_cell(), p)
 
     @property
     def function_space(self):
@@ -97,11 +99,11 @@ class C0_SIPG(tb.AbstractFormulation):
 
     def velocity_for_output(self, soln_var):
         mesh = soln_var.function_space.mesh
-        uh = dolfinx.fem.Function(dolfinx.fem.VectorFunctionSpace(
-            mesh, ("DG", self.p - 1)))
+        uh = dolfinx.fem.Function(dolfinx.fem.functionspace(
+            mesh, ("DG", self.p - 1, (mesh.geometry.dim,))))
         uh.interpolate(dolfinx.fem.Expression(
             self.velocity(soln_var),
-            uh.function_space.element.interpolation_points()))
+            uh.function_space.element.interpolation_points))
         return uh
 
     def formulate(self, mu, f, soln_var):

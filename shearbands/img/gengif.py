@@ -6,9 +6,9 @@ import dolfinx
 import matplotlib.pyplot as plt
 
 mesh = adios4dolfinx.read_mesh(
-    MPI.COMM_WORLD, f"../checkpoint_{0:04}.bp", "BP4",
+    f"../checkpoint_{0:04}.bp", MPI.COMM_WORLD, "BP4",
     dolfinx.mesh.GhostMode.none)
-phi = dolfinx.fem.Function(dolfinx.fem.FunctionSpace(mesh, ("CG", 2)))
+phi = dolfinx.fem.Function(dolfinx.fem.functionspace(mesh, ("Lagrange", 2)))
 
 xlim = (-2.0, 2.0)
 ylim = (-2.0, 2.0)
@@ -34,7 +34,7 @@ def render_frame(i):
     plt.gcf().set_size_inches(2, 2)
 
     adios4dolfinx.read_function(
-        phi, f"../checkpoint_{i:04}.bp", "BP4")
+        f"../checkpoint_{i:04}.bp", phi, "BP4")
     phi_values = phi.eval(xyz, cells).reshape(x.shape)
     plt.pcolor(x, y, phi_values, vmin=0.995, vmax=1.005, cmap="Greys")
 

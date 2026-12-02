@@ -47,9 +47,11 @@ def generate_spherical_shell_gmsh(
         gmsh.model.mesh.generate(3)
         gmsh.model.mesh.set_order(geom_p)
 
-    partitioner = mesh.create_cell_partitioner(mesh.GhostMode.none)
-    msh, cell_tags, ft = io.gmshio.model_to_mesh(
+    partitioner = mesh.create_cell_partitioner(
+        mesh.GhostMode.none, max_facet_to_cell_links=2)
+    mesh_data = io.gmsh.model_to_mesh(
         gmsh.model, comm, rank=0, gdim=3, partitioner=partitioner)
+    msh, ft = mesh_data.mesh, mesh_data.facet_tags
     ft.name = "Facet markers"
 
     return msh, ft, boundary_id
@@ -70,13 +72,12 @@ def generate_box(comm: MPI.Intracomm, coords: list, n: list, order: int,
         The box mesh
     """
     domain = ufl.Mesh(basix.ufl.element(
-        "Q", "hexahedron", order, gdim=3,
+        "Q", "hexahedron", order,
         lagrange_variant=basix.LagrangeVariant.equispaced, shape=(3,)))
-    dofs_per_cell = len(
-        domain.ufl_coordinate_element().entity_closure_dofs[3][0])
-    num_vertices = dofs_per_cell // domain.ufl_coordinate_element().block_size
+    num_vertices = domain.ufl_coordinate_element().dim \
+        // domain.ufl_coordinate_element().block_size
 
-    cells = np.empty((0, num_vertices), dtype=int)
+    cells = np.empty((0, num_vertices), dtype=np.int64)
     geom = np.empty((0, 3), dtype=np.double)
     if comm.rank == gen_on_rank:
         p0, p1 = coords
@@ -161,8 +162,9 @@ def generate_box(comm: MPI.Intracomm, coords: list, n: list, order: int,
                             cell.append(coord_to_vertex(i, j, k))
 
             cells.append(cell)
+        cells = np.array(cells, dtype=np.int64)
 
-    mesh = dolfinx.mesh.create_mesh(MPI.COMM_WORLD, cells, geom, domain)
+    mesh = dolfinx.mesh.create_mesh(comm, cells, domain, geom)
     return mesh
 
 

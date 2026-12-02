@@ -1,9 +1,9 @@
-import dolfinx.cpp.io
 from mpi4py import MPI
 from petsc4py import PETSc
 
 import numpy as np
 import ufl
+import basix.ufl
 import dolfinx
 import dolfinx.fem.petsc
 
@@ -21,8 +21,10 @@ def print0(*args):
 
 with dolfinx.io.XDMFFile(MPI.COMM_WORLD, "disk.xdmf", "r") as fi:
     mesh = fi.read_mesh(
-        name="mesh", ghost_mode=dolfinx.cpp.mesh.GhostMode.none)
+        name="mesh", ghost_mode=dolfinx.mesh.GhostMode.none)
     mesh.topology.create_connectivity(mesh.topology.dim - 1, 0)
+    mesh.topology.create_connectivity(
+        mesh.topology.dim - 1, mesh.topology.dim)
     facet_tags = fi.read_meshtags(mesh, name="facets")
 
 # Due to the complexity of the formulation the FFCx implicit quadrature degree
@@ -48,15 +50,18 @@ nexp = (1 - n) / n
 
 # Function spaces
 p = 2
-CGp = ufl.FiniteElement("CG", mesh.ufl_cell(), p)
-CGk = ufl.FiniteElement("CG", mesh.ufl_cell(), p - 1)
-CGp_vec = ufl.VectorElement("CG", mesh.ufl_cell(), p)
-QC = dolfinx.fem.FunctionSpace(mesh, CGp)
-PHI = dolfinx.fem.FunctionSpace(mesh, CGp)
-Q = dolfinx.fem.FunctionSpace(mesh, CGk)
-V = dolfinx.fem.FunctionSpace(mesh, CGp_vec)
+CGp = basix.ufl.element("Lagrange", mesh.basix_cell(), p)
+CGk = basix.ufl.element("Lagrange", mesh.basix_cell(), p - 1)
+CGp_vec = basix.ufl.element(
+    "Lagrange", mesh.basix_cell(), p, shape=(mesh.geometry.dim,))
+QC = dolfinx.fem.functionspace(mesh, CGp)
+PHI = dolfinx.fem.functionspace(mesh, CGp)
+Q = dolfinx.fem.functionspace(mesh, CGk)
+V = dolfinx.fem.functionspace(mesh, CGp_vec)
 
-u, p, phi, p_c = map(dolfinx.fem.Function, (V, Q, PHI, QC))
+# Names are used to label the fieldsplit preconditioner blocks
+u, p, phi, p_c = (dolfinx.fem.Function(V_, name=name) for V_, name in
+                  zip((V, Q, PHI, QC), ("u", "p", "phi", "p_c")))
 u_n, p_n, phi_n, p_c_n = map(dolfinx.fem.Function, (V, Q, PHI, QC))
 v, q, psi, q_c = map(ufl.TestFunction, (V, Q, PHI, QC))
 
@@ -119,13 +124,12 @@ elif mesh.topology.dim == 3:
 
 # Cell measures of high order geometries are not supported inherently by UFL
 # and FFCx. Here we compute the measure of cell volume.
-h = dolfinx.fem.Function(dolfinx.fem.FunctionSpace(mesh, ("DG", 0)))
-h.vector.array[:] = dolfinx.cpp.mesh.h(
-    mesh._cpp_object, mesh.topology.dim, np.arange(
-        mesh.topology.index_map(mesh.topology.dim).size_local, dtype=np.int32))
 h_measure = dolfinx.cpp.mesh.h(
     mesh._cpp_object, mesh.topology.dim, np.arange(
         mesh.topology.index_map(mesh.topology.dim).size_local, dtype=np.int32))
+h = dolfinx.fem.Function(dolfinx.fem.functionspace(mesh, ("DG", 0)))
+h.x.array[:h_measure.shape[0]] = h_measure
+h.x.scatter_forward()
 
 # Parameters used for time stepping and CFL criterion estimation
 hmin = mesh.comm.allreduce(h_measure.min(), op=MPI.MIN)
@@ -199,61 +203,44 @@ P = [[J[0][0], J[0][1], J[0][2], J[0][3]],
 if matrix_type is MatrixType.block:
     P = None
 
-# Construct nonlinear solvers
-F, J, P = map(dolfinx.fem.form, (F, J, P))
-problem = solver_utils.NonlinearPDE_SNESProblem(F, J, U, bcs_V, P)
-problem.F = problem.F_block if matrix_type is MatrixType.block \
-    else problem.F_nest
-problem.J = problem.J_block if matrix_type is MatrixType.block \
-    else problem.J_nest
-
-if matrix_type is MatrixType.block:
-    Jmat = dolfinx.fem.petsc.create_matrix_block(J)
-    Pmat = None
-    Fvec = dolfinx.fem.petsc.create_vector_block(F)
-    x0 = dolfinx.fem.petsc.create_vector_block(F)
-elif matrix_type is MatrixType.nest:
-    Jmat = dolfinx.fem.petsc.create_matrix_nest(J)
-    Pmat = dolfinx.fem.petsc.create_matrix_nest(P)
-    Fvec = dolfinx.fem.petsc.create_vector_nest(F)
-    x0 = dolfinx.fem.petsc.create_vector_nest(F)
-
-# Scatter local vectors for initial guess
-if matrix_type is MatrixType.block:
-    array_r = [u_.vector.array_r for u_ in U]
-    im_bs = [(u_.function_space.dofmap.index_map,
-              u_.function_space.dofmap.index_map_bs)
-             for u_ in U]
-    dolfinx.cpp.la.petsc.scatter_local_vectors(x0, array_r, im_bs)
-    x0.ghostUpdate(addv=PETSc.InsertMode.INSERT,
-                   mode=PETSc.ScatterMode.FORWARD)
-else:
-    for u_, sub_vec in zip(U, x0.getNestSubVecs()):
-        sub_vec.array[:] = u_.vector.array_r
-        sub_vec.ghostUpdate(addv=PETSc.InsertMode.INSERT,
-                            mode=PETSc.ScatterMode.FORWARD)
-
-# Setup solvers
-snes = PETSc.SNES().create(mesh.comm)
-snes.setTolerances(atol=1e-7, max_it=200)
-
+# Construct nonlinear solvers. Ghost updates and the transfer of the solution
+# between the PETSc vector and FE functions are handled by
+# dolfinx.fem.petsc.NonlinearProblem.
 if matrix_type is MatrixType.block:
     # For the monolithic blocked problem employ direct solver, intended for 2D
-    snes.getKSP().setType("preonly")
-    snes.getKSP().getPC().setType("lu")
-    snes.getKSP().getPC().setFactorSolverType("mumps")
+    petsc_options = {
+        "ksp_type": "preonly",
+        "pc_type": "lu",
+        "pc_factor_mat_solver_type": "mumps",
+    }
 else:
     # Approximate method for nested matrices, intended for 3D
-    nested_IS = Jmat.getNestISs()
-    snes.getKSP().setType("fgmres")
-    snes.getKSP().getPC().setType("fieldsplit")
-    snes.getKSP().getPC().setFieldSplitType(PETSc.PC.CompositeType.SYMMETRIC_MULTIPLICATIVE)
-    snes.getKSP().getPC().setFieldSplitIS(["phi", nested_IS[0][0]],
-                                          ["p_c", nested_IS[0][1]],
-                                          ["u", nested_IS[0][2]],
-                                          ["p", nested_IS[0][3]])
+    petsc_options = {
+        "ksp_type": "fgmres",
+        "ksp_monitor": None,
+        "ksp_rtol": 1e-6,
+        "ksp_atol": 1e-8,
+        "ksp_max_it": 50,
+        "pc_type": "fieldsplit",
+        "pc_fieldsplit_type": "symmetric_multiplicative",
+    }
+petsc_options.update({
+    "snes_atol": 1e-7,
+    "snes_max_it": 200,
+    "snes_monitor": None,
+    "snes_converged_reason": None,
+})
 
-    ksp_phi, ksp_p_c, ksp_u, ksp_p = snes.getKSP().getPC().getFieldSplitSubKSP()
+problem = dolfinx.fem.petsc.NonlinearProblem(
+    F, U, J=J, P=P, bcs=bcs_V, kind=matrix_type.petsc_kind,
+    petsc_options_prefix="shearbands_", petsc_options=petsc_options)
+snes = problem.solver
+
+if matrix_type is MatrixType.nest:
+    # The fieldsplit index sets are transferred from the nested preconditioner
+    # matrix by dolfinx.fem.petsc.NonlinearProblem
+    ksp_phi, ksp_p_c, ksp_u, ksp_p = \
+        snes.getKSP().getPC().getFieldSplitSubKSP()
     ksp_phi.setType("gmres")
     ksp_phi.getPC().setType("bjacobi")
     ksp_p_c.setType("gmres")
@@ -264,58 +251,46 @@ else:
     ksp_p.setType("gmres")
     ksp_p.getPC().setType("bjacobi")
 
-    Jmat_VV = Jmat.getNestSubMatrix(2, 2)
+    opts = PETSc.Options()
+    opts[f"{ksp_u.getOptionsPrefix()}mg_levels_ksp_chebyshev_esteig_steps"] = 10
+    ksp_u.setFromOptions()
+
+    Jmat_VV = problem.A.getNestSubMatrix(2, 2)
     Jmat_VV.setNearNullSpace(solver_utils.build_symmetric_gradient_nullspace(V))
-
-opts = PETSc.Options()
-opts["snes_monitor"] = None
-if matrix_type is MatrixType.nest:
-    opts["ksp_monitor"] = None
-    opts["ksp_rtol"] = 1e-6
-    opts["ksp_atol"] = 1e-8
-    opts["ksp_max_it"] = 50
-    opts["ksp_u_mg_levels_ksp_chebyshev_esteig_steps"] = 10
-opts["snes_converged_reason"] = None
-snes.setFromOptions()
-
-snes.setFunction(problem.F, Fvec)
-snes.setJacobian(problem.J, Jmat, Pmat)
 
 # Speed interpolation used CFL criterion estimate
 u_spd = u.sub(0).collapse()
 u_spd_expr = dolfinx.fem.Expression(
-    ufl.sqrt(u_n**2), u_spd.function_space.element.interpolation_points())
+    ufl.sqrt(u_n**2), u_spd.function_space.element.interpolation_points)
 
-with dolfinx.io.VTXWriter(mesh.comm, "output.bp", phi, "bp4") as fi:
+with dolfinx.io.VTXWriter(mesh.comm, "output.bp", phi, engine="BP4") as fi:
     fi.write(0.0)
 
     # Initial continuation steps
     if not np.isclose(n.value, n_val_target):
         for un_, u_ in zip(Un, U):
-            un_.vector.array = u_.vector.array_r
-            un_.x.scatter_forward()
+            un_.x.array[:] = u_.x.array
         for n_val in np.linspace(2.0, n_val_target, 5):
             PETSc.Sys.Print(f"Continuation: n_val = {n_val}")
             n.value = n_val
-            snes.solve(None, x0)
+            problem.solve()
 
     for j in range(max_steps := 1000):
         # Update previous time step variables
         for un_, u_ in zip(Un, U):
-            un_.vector.array = u_.vector.array_r
-            un_.x.scatter_forward()
+            un_.x.array[:] = u_.x.array
 
         if j > 0:
             u_spd.interpolate(u_spd_expr)
             u_spd.x.scatter_forward()
-            dt.value = (c_cfl := 2.0) * hmin / u_spd.vector.max()[1]
+            dt.value = (c_cfl := 2.0) * hmin / u_spd.x.petsc_vec.max()[1]
         t.value = t.value + dt.value
         print0(f"Time step: {j} of {max_steps}, "
                f"dt={dt.value:.3e}, t={t.value:.3e}")
 
-        # solver_utils.NonlinearPDE_SNESProblem handles ghosts and solution
+        # dolfinx.fem.petsc.NonlinearProblem handles ghosts and solution
         # updates
-        snes.solve(None, x0)
+        problem.solve()
 
         if snes.getConvergedReason() < 0:
             PETSc.Sys.Print("SNES did not converge. Ending simulation.")

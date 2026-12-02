@@ -57,6 +57,5 @@ def deforming_slab_velocity_kdtree(
     bs = u_slab.function_space.dofmap.bs
     slab_dofs_unrolled = np.fromiter(
         ((dof * bs + k) for dof in slab_dofs for k in range(bs)), dtype=np.int32)
-    with u_slab.vector.localForm() as lvec:
-        lvec.array[slab_dofs_unrolled] += d[idx].flatten() / dt_val
+    u_slab.x.array[slab_dofs_unrolled] += d[idx].flatten() / dt_val
     u_slab.x.scatter_forward()

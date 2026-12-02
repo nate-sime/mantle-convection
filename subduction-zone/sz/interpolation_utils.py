@@ -1,5 +1,4 @@
 import numpy as np
-from petsc4py import PETSc
 import dolfinx
 
 
@@ -35,7 +34,7 @@ def nonmatching_interpolate(u1: dolfinx.fem.Function, u2: dolfinx.fem.Function,
         mesh1, mesh1.topology.dim, padding=padding)
     bbtree_global = bbtree.create_global_tree(mesh1.comm)
 
-    u2_n_ldofs = u2.vector.getLocalSize()
+    u2_n_ldofs = im2.size_local * bs
     u2_coeffs = np.zeros(u2_n_ldofs, dtype=np.double)
     off_proc_points = []
     exterior_points = []
@@ -45,7 +44,7 @@ def nonmatching_interpolate(u1: dolfinx.fem.Function, u2: dolfinx.fem.Function,
         cell_candidates = dolfinx.geometry.compute_collisions_points(
             bbtree, p)
         cell = dolfinx.geometry.compute_colliding_cells(
-            mesh1, cell_candidates, p)
+            mesh1, cell_candidates, p).links(0)
 
         if len(cell) > 0:
             cell = cell[0]
@@ -84,7 +83,7 @@ def nonmatching_interpolate(u1: dolfinx.fem.Function, u2: dolfinx.fem.Function,
             cell_candidates = dolfinx.geometry.compute_collisions_points(
                 bbtree, p)
             cell = dolfinx.geometry.compute_colliding_cells(
-                mesh1, cell_candidates, p)
+                mesh1, cell_candidates, p).links(0)
 
             if len(cell) > 0:
                 cell = cell[0]
@@ -126,8 +125,8 @@ def nonmatching_interpolate(u1: dolfinx.fem.Function, u2: dolfinx.fem.Function,
         mesh1_cell_midpoint_tree = dolfinx.geometry.create_midpoint_tree(
             mesh1, mesh1.topology.dim, entities)
 
-        c2vg = dolfinx.cpp.mesh.entities_to_geometry(
-            mesh1._cpp_object, mesh1.topology.dim,
+        c2vg = dolfinx.mesh.entities_to_geometry(
+            mesh1, mesh1.topology.dim,
             np.arange(mesh1.topology.index_map(mesh1.topology.dim).size_local,
                       dtype=np.int32),
             False)
@@ -138,7 +137,7 @@ def nonmatching_interpolate(u1: dolfinx.fem.Function, u2: dolfinx.fem.Function,
                 cell = dolfinx.geometry.compute_closest_entity(
                     bbtree, mesh1_cell_midpoint_tree, mesh1, p)
                 r = dolfinx.geometry.squared_distance(
-                    mesh1, mesh1.topology.dim, cell, p)
+                    mesh1, mesh1.topology.dim, cell, p)[0]
 
                 c0 = mesh1.geometry.x[c2vg[cell[0]]]
                 s0 = dolfinx.geometry.compute_distance_gjk(c0, p)
@@ -160,6 +159,5 @@ def nonmatching_interpolate(u1: dolfinx.fem.Function, u2: dolfinx.fem.Function,
         idx_min = np.argmin(r)
         u2_coeffs[dof * bs:dof * bs + bs] = v[idx_min]
 
-    u2.vector.setArray(u2_coeffs)
-    u2.vector.ghostUpdate(addv=PETSc.InsertMode.INSERT,
-                          mode=PETSc.ScatterMode.FORWARD)
+    u2.x.array[:u2_n_ldofs] = u2_coeffs
+    u2.x.scatter_forward()
