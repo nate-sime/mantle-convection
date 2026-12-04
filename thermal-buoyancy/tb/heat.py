@@ -1,5 +1,6 @@
 import numpy as np
 import ufl
+import basix.ufl
 import dolfinx
 
 import tb
@@ -9,10 +10,10 @@ import tb.utils
 class ContinuousLagrange(tb.AbstractFormulation):
     def __init__(self, mesh, p):
         Ve = self.ufl_element(mesh, p)
-        self.V = dolfinx.fem.FunctionSpace(mesh, Ve)
+        self.V = dolfinx.fem.functionspace(mesh, Ve)
 
     def ufl_element(self, mesh, p):
-        return ufl.FiniteElement("CG", mesh.ufl_cell(), p)
+        return basix.ufl.element("Lagrange", mesh.basix_cell(), p)
 
     @property
     def function_space(self):

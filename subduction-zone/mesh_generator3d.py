@@ -309,9 +309,11 @@ def generate(comm: MPI.Intracomm,
         gmsh.model.mesh.set_order(geom_degree)
 
     partitioner = dolfinx.mesh.create_cell_partitioner(
-        dolfinx.mesh.GhostMode.none)
-    mesh, cell_tags, facet_tags = dolfinx.io.gmshio.model_to_mesh(
+        dolfinx.mesh.GhostMode.none, max_facet_to_cell_links=2)
+    mesh_data = dolfinx.io.gmsh.model_to_mesh(
         gmsh.model, MPI.COMM_WORLD, rank=0, gdim=3, partitioner=partitioner)
+    mesh, cell_tags, facet_tags = \
+        mesh_data.mesh, mesh_data.cell_tags, mesh_data.facet_tags
 
     gmsh.finalize()
     return mesh, cell_tags, facet_tags

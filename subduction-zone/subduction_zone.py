@@ -14,22 +14,37 @@ def print0(*args):
 sz_data = model.SZData()
 Labels = model.Labels
 
+
+def all_cells(mesh: dolfinx.mesh.Mesh) -> np.ndarray:
+    """
+    Indices of all cells, owned and ghosted, on this process.
+    """
+    cell_imap = mesh.topology.index_map(mesh.topology.dim)
+    return np.arange(cell_imap.size_local + cell_imap.num_ghosts,
+                     dtype=np.int32)
+
 # Read meshes and partition over all processes
 with dolfinx.io.XDMFFile(MPI.COMM_WORLD, "subduction_zone.xdmf", "r") as fi:
     mesh = fi.read_mesh(
         name="zone", ghost_mode=dolfinx.mesh.GhostMode.none)
     mesh.topology.create_connectivity(mesh.topology.dim - 1, 0)
+    mesh.topology.create_connectivity(
+        mesh.topology.dim - 1, mesh.topology.dim)
     facet_tags = fi.read_meshtags(mesh, name="zone_facets")
     cell_tags = fi.read_meshtags(mesh, name="zone_cells")
 
     wedge_mesh = fi.read_mesh(
         name="wedge", ghost_mode=dolfinx.mesh.GhostMode.none)
     wedge_mesh.topology.create_connectivity(wedge_mesh.topology.dim - 1, 0)
+    wedge_mesh.topology.create_connectivity(
+        wedge_mesh.topology.dim - 1, wedge_mesh.topology.dim)
     wedge_facet_tags = fi.read_meshtags(wedge_mesh, name="wedge_facets")
 
     slab_mesh = fi.read_mesh(
         name="slab", ghost_mode=dolfinx.mesh.GhostMode.none)
     slab_mesh.topology.create_connectivity(slab_mesh.topology.dim - 1, 0)
+    slab_mesh.topology.create_connectivity(
+        slab_mesh.topology.dim - 1, slab_mesh.topology.dim)
     slab_facet_tags = fi.read_meshtags(slab_mesh, name="slab_facets")
 
 # Set up the Stokes and Heat problems in the full zone and its subdomains
@@ -67,42 +82,34 @@ Th.name = "T"
 uh_wedge.name = "u"
 
 # Interpolation data to transfer the velocity on wedge/slab to the full mesh
-V_full = dolfinx.fem.FunctionSpace(mesh, ("DG", p_order, (mesh.geometry.dim,)))
+V_full = dolfinx.fem.functionspace(mesh, ("DG", p_order, (mesh.geometry.dim,)))
 uh_full = dolfinx.fem.Function(V_full, name="u_full")
 
 wedge_cells = cell_tags.indices[cell_tags.values == Labels.wedge]
-uh_wedge2full_interp_data = \
-    dolfinx.fem.create_nonmatching_meshes_interpolation_data(
-        uh_full.function_space.mesh.geometry,
-        uh_full.function_space.element,
-        uh_wedge.function_space.mesh._cpp_object, wedge_cells)
+uh_wedge2full_interp_data = dolfinx.fem.create_interpolation_data(
+    uh_full.function_space, uh_wedge.function_space, wedge_cells)
 
 slab_cells = cell_tags.indices[cell_tags.values == Labels.slab]
-uh_slab2full_interp_data = \
-    dolfinx.fem.create_nonmatching_meshes_interpolation_data(
-        uh_full.function_space.mesh.geometry,
-        uh_full.function_space.element,
-        uh_slab.function_space.mesh._cpp_object, slab_cells)
+uh_slab2full_interp_data = dolfinx.fem.create_interpolation_data(
+    uh_full.function_space, uh_slab.function_space, slab_cells)
 
 # Interpolation data to transfer the full zone temperature to the wedge mesh
-S_wedge = dolfinx.fem.FunctionSpace(wedge_mesh, ("CG", p_order))
+S_wedge = dolfinx.fem.functionspace(wedge_mesh, ("Lagrange", p_order))
 Th_wedge = dolfinx.fem.Function(S_wedge, name="T_wedge")
-Th_full2wedge_interp_data = \
-    dolfinx.fem.create_nonmatching_meshes_interpolation_data(
-        Th_wedge.function_space.mesh._cpp_object,
-        Th_wedge.function_space.element,
-        Th.function_space.mesh._cpp_object)
-Th_wedge.interpolate(Th, nmm_interpolation_data=Th_full2wedge_interp_data)
+wedge_mesh_cells = all_cells(wedge_mesh)
+Th_full2wedge_interp_data = dolfinx.fem.create_interpolation_data(
+    Th_wedge.function_space, Th.function_space, wedge_mesh_cells)
+Th_wedge.interpolate_nonmatching(
+    Th, wedge_mesh_cells, Th_full2wedge_interp_data)
 Th_wedge.x.scatter_forward()
 
-S_slab = dolfinx.fem.FunctionSpace(slab_mesh, ("CG", p_order))
+S_slab = dolfinx.fem.functionspace(slab_mesh, ("Lagrange", p_order))
 Th_slab = dolfinx.fem.Function(S_slab, name="T_slab")
-Th_full2slab_interp_data = \
-    dolfinx.fem.create_nonmatching_meshes_interpolation_data(
-        Th_slab.function_space.mesh._cpp_object,
-        Th_slab.function_space.element,
-        Th.function_space.mesh._cpp_object)
-Th_slab.interpolate(Th, nmm_interpolation_data=Th_full2slab_interp_data)
+slab_mesh_cells = all_cells(slab_mesh)
+Th_full2slab_interp_data = dolfinx.fem.create_interpolation_data(
+    Th_slab.function_space, Th.function_space, slab_mesh_cells)
+Th_slab.interpolate_nonmatching(
+    Th, slab_mesh_cells, Th_full2slab_interp_data)
 Th_slab.x.scatter_forward()
 
 # Initialise the solvers generating underlying matrices, vectors and KSPs.
@@ -151,7 +158,7 @@ heat_problem.init(uh_full, sz_data, depth, slab_inlet_temp,
 # Useful initial guess for strainrate dependent viscosities
 if tdim == 2:
     gkb_wedge_flow_ = lambda x: model.gkb_wedge_flow(x, sz_data.plate_thickness)
-    uh_full.interpolate(gkb_wedge_flow_, cells=wedge_cells)
+    uh_full.interpolate(gkb_wedge_flow_, cells0=wedge_cells)
     uh_full.x.scatter_forward()
     uh_wedge.interpolate(gkb_wedge_flow_)
     uh_wedge.x.scatter_forward()
@@ -161,8 +168,7 @@ else:
 
 # Compare temperature difference between Picard iterations
 Th0 = dolfinx.fem.Function(Th.function_space)
-Th0.vector.array = Th.vector.array_r
-Th0.x.scatter_forward()
+Th0.x.array[:] = Th.x.array
 
 for picard_it in range(max_picard_its := 25):
     # Solve Stokes and interpolate velocity approximation into full geometry
@@ -170,17 +176,15 @@ for picard_it in range(max_picard_its := 25):
         print0("Solving wedge problem")
         stokes_problem_wedge.assemble_stokes_system()
         stokes_problem_wedge.solve_stokes_system(uh_wedge)
-        uh_full.interpolate(
-            uh_wedge, cells=wedge_cells,
-            nmm_interpolation_data=uh_wedge2full_interp_data)
+        uh_full.interpolate_nonmatching(
+            uh_wedge, wedge_cells, uh_wedge2full_interp_data)
 
     if (not eta_slab_is_linear) or (picard_it == 0):
         print0("Solving slab problem")
         stokes_problem_slab.assemble_stokes_system()
         stokes_problem_slab.solve_stokes_system(uh_slab)
-        uh_full.interpolate(
-            uh_slab, cells=slab_cells,
-            nmm_interpolation_data=uh_slab2full_interp_data)
+        uh_full.interpolate_nonmatching(
+            uh_slab, slab_cells, uh_slab2full_interp_data)
     uh_full.x.scatter_forward()
 
     # Solve temperature
@@ -189,8 +193,9 @@ for picard_it in range(max_picard_its := 25):
     heat_problem.solve_temperature_system(Th)
 
     # Check convergence
-    Th_l2 = Th.vector.norm(PETSc.NormType.NORM_2)
-    T_diff = (Th.vector - Th0.vector).norm(PETSc.NormType.NORM_2) / Th_l2
+    Th_l2 = Th.x.petsc_vec.norm(PETSc.NormType.NORM_2)
+    T_diff = (Th.x.petsc_vec - Th0.x.petsc_vec).norm(
+        PETSc.NormType.NORM_2) / Th_l2
     print0(f"Picard it {picard_it: {int(np.ceil(np.log10(max_picard_its)))}d}:"
            f" T_diff = {T_diff:.3e}")
 
@@ -198,19 +203,20 @@ for picard_it in range(max_picard_its := 25):
         break
 
     # Interpolate temperature approximation into wedge geometry
-    Th_wedge.interpolate(Th, nmm_interpolation_data=Th_full2wedge_interp_data)
+    Th_wedge.interpolate_nonmatching(
+        Th, wedge_mesh_cells, Th_full2wedge_interp_data)
     Th_wedge.x.scatter_forward()
-    Th_slab.interpolate(Th, nmm_interpolation_data=Th_full2slab_interp_data)
+    Th_slab.interpolate_nonmatching(
+        Th, slab_mesh_cells, Th_full2slab_interp_data)
     Th_slab.x.scatter_forward()
-    Th0.vector.array = Th.vector.array_r
-    Th0.x.scatter_forward()
+    Th0.x.array[:] = Th.x.array
 
 # Evaluate T at point of interest (poi)
 tree = dolfinx.geometry.bb_tree(mesh, mesh.geometry.dim)
 poi = np.array([60.0, -60.0, 0], np.float64)
 cell_candidates = dolfinx.geometry.compute_collisions_points(tree, poi)
 cell_collided = dolfinx.geometry.compute_colliding_cells(
-    mesh, cell_candidates, poi)
+    mesh, cell_candidates, poi).links(0)
 
 T_pt = None
 if len(cell_collided) > 0:
@@ -222,11 +228,11 @@ if mesh.comm.rank == 0:
     print(f"T_pt = {[T_val for T_val in T_pt if T_val is not None]} C",
           flush=True)
 
-with dolfinx.io.VTXWriter(mesh.comm, "temperature.bp", Th, "bp4") as f:
+with dolfinx.io.VTXWriter(mesh.comm, "temperature.bp", Th, engine="BP4") as f:
     f.write(0.0)
-with dolfinx.io.VTXWriter(mesh.comm, "velocity_wedge.bp", uh_wedge, "bp4") as f:
+with dolfinx.io.VTXWriter(mesh.comm, "velocity_wedge.bp", uh_wedge, engine="BP4") as f:
     f.write(0.0)
-with dolfinx.io.VTXWriter(mesh.comm, "velocity_slab.bp", uh_slab, "bp4") as f:
+with dolfinx.io.VTXWriter(mesh.comm, "velocity_slab.bp", uh_slab, engine="BP4") as f:
     f.write(0.0)
-with dolfinx.io.VTXWriter(mesh.comm, "velocity.bp", uh_full, "bp4") as f:
+with dolfinx.io.VTXWriter(mesh.comm, "velocity.bp", uh_full, engine="BP4") as f:
     f.write(0.0)

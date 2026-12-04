@@ -3,6 +3,7 @@ import typing
 from petsc4py import PETSc
 import numpy as np
 import dolfinx
+import dolfinx.fem.petsc
 import ufl
 
 import sz
@@ -104,23 +105,15 @@ def facet_local_projection(
     pattern.insert_diagonal(deac_blocks)
     pattern.finalize()
     u_0 = dolfinx.fem.Function(V)
-    u_0.vector.set(0)
+    u_0.x.array[:] = 0.0
 
     bc_deac = dolfinx.fem.dirichletbc(u_0, deac_blocks)
     A = dolfinx.cpp.la.petsc.create_matrix(comm, pattern)
     A.zeroEntries()
 
-    # Assemble the matrix with all entries
-    form_coeffs = dolfinx.cpp.fem.pack_coefficients(bilinear_form._cpp_object)
-    form_consts = dolfinx.cpp.fem.pack_constants(bilinear_form._cpp_object)
-    dolfinx.cpp.fem.petsc.assemble_matrix(
-        A, bilinear_form._cpp_object, form_consts, form_coeffs,
-        [bc_deac._cpp_object])
-    if bilinear_form.function_spaces[0] is bilinear_form.function_spaces[1]:
-        A.assemblyBegin(PETSc.Mat.AssemblyType.FLUSH)
-        A.assemblyEnd(PETSc.Mat.AssemblyType.FLUSH)
-        dolfinx.cpp.fem.petsc.insert_diagonal(
-            A, bilinear_form.function_spaces[0], [bc_deac._cpp_object], 1.0)
+    # Assemble the matrix with all entries and unit diagonal on the
+    # deactivated DoFs
+    dolfinx.fem.petsc.assemble_matrix(A, bilinear_form, bcs=[bc_deac])
     A.assemble()
     linear_form = dolfinx.fem.form(L, jit_options=jit_options,
                             form_compiler_options=form_compiler_options)
@@ -136,9 +129,8 @@ def facet_local_projection(
     solver.setType("cg")
     solver.rtol = 1e-8
     solver.setOperators(A)
-    solver.solve(b, f_h.vector)
-    f_h.vector.ghostUpdate(
-        addv=PETSc.InsertMode.INSERT, mode=PETSc.ScatterMode.FORWARD)
+    solver.solve(b, f_h.x.petsc_vec)
+    f_h.x.scatter_forward()
     return f_h
 
 
@@ -148,9 +140,9 @@ class Stokes:
         self.mesh = mesh
         self.facet_tags = facet_tags
         self.p_order = p_order
-        self.V = dolfinx.fem.FunctionSpace(
-            mesh, ("CG", p_order, (mesh.geometry.dim,)))
-        self.Q = dolfinx.fem.FunctionSpace(mesh, ("CG", p_order - 1))
+        self.V = dolfinx.fem.functionspace(
+            mesh, ("Lagrange", p_order, (mesh.geometry.dim,)))
+        self.Q = dolfinx.fem.functionspace(mesh, ("Lagrange", p_order - 1))
 
     def init(self, uh, Th, eta, slab_velocity, use_iterative_solver):
         facet_tags = self.facet_tags
@@ -170,8 +162,9 @@ class Stokes:
         # Free slip terms
         n = ufl.FacetNormal(mesh)
         h = ufl.CellDiameter(mesh)
-        ds = ufl.Measure("ds", subdomain_data=facet_tags)
-        alpha = dolfinx.fem.Constant(mesh, 20.0 * V.ufl_element().degree() ** 2)
+        ds = ufl.Measure("ds", domain=mesh, subdomain_data=facet_tags)
+        alpha = dolfinx.fem.Constant(
+            mesh, 20.0 * V.ufl_element().embedded_superdegree ** 2)
         ds_fs = ds(Labels.free_slip)
         a_u00 += - ufl.inner(sigma(u, uh, Th), ufl.outer(ufl.dot(v, n) * n, n)) * ds_fs\
                  - ufl.inner(ufl.outer(ufl.dot(u, n) * n, n), sigma(v, uh, Th)) * ds_fs\
@@ -219,9 +212,10 @@ class Stokes:
         self.a_u = a_u
         self.a_p = a_p
         self.L_u = L_u
-        self.A_u = dolfinx.fem.petsc.create_matrix_block(a_u)
-        self.P_u = dolfinx.fem.petsc.create_matrix_block(a_p)
-        self.b_u = dolfinx.fem.petsc.create_vector_block(L_u)
+        self.A_u = dolfinx.fem.petsc.create_matrix(a_u, kind="mpi")
+        self.P_u = dolfinx.fem.petsc.create_matrix(a_p, kind="mpi")
+        self.b_u = dolfinx.fem.petsc.create_vector(
+            dolfinx.fem.extract_function_spaces(L_u), kind="mpi")
 
         ksp_u = PETSc.KSP().create(mesh.comm)
 
@@ -232,9 +226,9 @@ class Stokes:
         offset_p = offset_u + V_map.size_local * V.dofmap.index_map_bs
         is_u = PETSc.IS().createStride(
             V_map.size_local * V.dofmap.index_map_bs, offset_u, 1,
-            comm=PETSc.COMM_SELF)
+            comm=mesh.comm)
         is_p = PETSc.IS().createStride(
-            Q_map.size_local, offset_p, 1, comm=PETSc.COMM_SELF)
+            Q_map.size_local, offset_p, 1, comm=mesh.comm)
         ksp_u.getPC().setFieldSplitIS(("u", is_u), ("p", is_p))
 
         if use_iterative_solver:
@@ -267,19 +261,26 @@ class Stokes:
 
     def assemble_stokes_system(self):
         self.A_u.zeroEntries()
-        dolfinx.fem.petsc.assemble_matrix_block(
+        dolfinx.fem.petsc.assemble_matrix(
             self.A_u, self.a_u, bcs=self.bcs_u)
         self.A_u.assemble()
 
         self.P_u.zeroEntries()
-        dolfinx.fem.petsc.assemble_matrix_block(
+        dolfinx.fem.petsc.assemble_matrix(
             self.P_u, self.a_p, bcs=self.bcs_u)
         self.P_u.assemble()
 
         with self.b_u.localForm() as b_u_local:
             b_u_local.set(0.0)
-        dolfinx.fem.petsc.assemble_vector_block(
-            self.b_u, self.L_u, self.a_u, bcs=self.bcs_u)
+        dolfinx.fem.petsc.assemble_vector(self.b_u, self.L_u)
+        bcs1 = dolfinx.fem.bcs_by_block(
+            dolfinx.fem.extract_function_spaces(self.a_u, 1), self.bcs_u)
+        dolfinx.fem.petsc.apply_lifting(self.b_u, self.a_u, bcs=bcs1)
+        self.b_u.ghostUpdate(addv=PETSc.InsertMode.ADD,
+                             mode=PETSc.ScatterMode.REVERSE)
+        bcs0 = dolfinx.fem.bcs_by_block(
+            dolfinx.fem.extract_function_spaces(self.L_u), self.bcs_u)
+        dolfinx.fem.petsc.set_bc(self.b_u, bcs0)
 
     def solve_stokes_system(self, uh):
         self.ksp_u.solve(self.b_u, self.x_u)
@@ -308,8 +309,9 @@ class StokesEvolving(Stokes):
         # Free slip terms
         n = ufl.FacetNormal(mesh)
         h = ufl.CellDiameter(mesh)
-        ds = ufl.Measure("ds", subdomain_data=facet_tags)
-        alpha = dolfinx.fem.Constant(mesh, 20.0 * V.ufl_element().degree() ** 2)
+        ds = ufl.Measure("ds", domain=mesh, subdomain_data=facet_tags)
+        alpha = dolfinx.fem.Constant(
+            mesh, 20.0 * V.ufl_element().embedded_superdegree ** 2)
 
         # We add the plate surface to free slip BCs assuming a high viscosity
         # is used to model rigidity
@@ -353,9 +355,10 @@ class StokesEvolving(Stokes):
         self.a_u = a_u
         self.a_p = a_p
         self.L_u = L_u
-        self.A_u = dolfinx.fem.petsc.create_matrix_block(a_u)
-        self.P_u = dolfinx.fem.petsc.create_matrix_block(a_p)
-        self.b_u = dolfinx.fem.petsc.create_vector_block(L_u)
+        self.A_u = dolfinx.fem.petsc.create_matrix(a_u, kind="mpi")
+        self.P_u = dolfinx.fem.petsc.create_matrix(a_p, kind="mpi")
+        self.b_u = dolfinx.fem.petsc.create_vector(
+            dolfinx.fem.extract_function_spaces(L_u), kind="mpi")
 
         ksp_u = PETSc.KSP().create(mesh.comm)
 
@@ -366,9 +369,9 @@ class StokesEvolving(Stokes):
         offset_p = offset_u + V_map.size_local * V.dofmap.index_map_bs
         is_u = PETSc.IS().createStride(
             V_map.size_local * V.dofmap.index_map_bs, offset_u, 1,
-            comm=PETSc.COMM_SELF)
+            comm=mesh.comm)
         is_p = PETSc.IS().createStride(
-            Q_map.size_local, offset_p, 1, comm=PETSc.COMM_SELF)
+            Q_map.size_local, offset_p, 1, comm=mesh.comm)
         ksp_u.getPC().setFieldSplitIS(("u", is_u), ("p", is_p))
 
         if use_iterative_solver:
@@ -407,8 +410,8 @@ class Heat:
         self.cell_tags = cell_tags
         self.facet_tags = facet_tags
         self.p_order = p_order
-        self.S = dolfinx.fem.FunctionSpace(mesh, ("CG", p_order))
-        self.DG_material = dolfinx.fem.FunctionSpace(mesh, ("DG", 0))
+        self.S = dolfinx.fem.functionspace(mesh, ("Lagrange", p_order))
+        self.DG_material = dolfinx.fem.functionspace(mesh, ("DG", 0))
 
     def init(self, uh: dolfinx.fem.Function, sz_data, depth: callable,
              slab_inlet_temp: callable, overriding_side_temp: callable,
@@ -432,25 +435,25 @@ class Heat:
             np.isin(self.cell_tags.values, (Labels.wedge, Labels.plate))]
         Q = dolfinx.fem.Function(self.DG_material)
         Q.interpolate(
-            lambda x: np.full_like(x[0], sz_data.Q_slab), cells=slab_cells)
+            lambda x: np.full_like(x[0], sz_data.Q_slab), cells0=slab_cells)
         Q.interpolate(
-            lambda x: sz_data.Q_wedge(depth(x)), cells=wedge_plate_cells)
+            lambda x: sz_data.Q_wedge(depth(x)), cells0=wedge_plate_cells)
         Q.x.scatter_forward()
         Q_prime = sz_data.Q_prime(Q)
 
         k = dolfinx.fem.Function(self.DG_material)
         k.interpolate(
-            lambda x: np.full_like(x[0], sz_data.k_slab), cells=slab_cells)
+            lambda x: np.full_like(x[0], sz_data.k_slab), cells0=slab_cells)
         k.interpolate(
-            lambda x: sz_data.k_wedge(depth(x)), cells=wedge_plate_cells)
+            lambda x: sz_data.k_wedge(depth(x)), cells0=wedge_plate_cells)
         k.x.scatter_forward()
         k_prime = sz_data.k_prime(k)
 
         rho = dolfinx.fem.Function(self.DG_material)
         rho.interpolate(
-            lambda x: np.full_like(x[0], sz_data.rho_slab), cells=slab_cells)
+            lambda x: np.full_like(x[0], sz_data.rho_slab), cells0=slab_cells)
         rho.interpolate(
-            lambda x: sz_data.rho_wedge(depth(x)), cells=wedge_plate_cells)
+            lambda x: sz_data.rho_wedge(depth(x)), cells0=wedge_plate_cells)
         rho.x.scatter_forward()
 
         cp = dolfinx.fem.Constant(mesh, sz_data.cp)
@@ -471,7 +474,7 @@ class Heat:
         overriding_temp.interpolate(overriding_side_temp)
         overriding_temp.x.scatter_forward()
 
-        ds = ufl.Measure("ds", subdomain_data=facet_tags)
+        ds = ufl.Measure("ds", domain=mesh, subdomain_data=facet_tags)
         alpha = dolfinx.fem.Constant(mesh, 20.0 * max(self.p_order, 1)**2)
         h = ufl.CellDiameter(mesh)
         n = ufl.FacetNormal(mesh)
@@ -513,7 +516,7 @@ class Heat:
         self.a_T = a_T
         self.L_T = L_T
         self.A_T = dolfinx.fem.petsc.create_matrix(self.a_T)
-        self.b_T = dolfinx.fem.petsc.create_vector(self.L_T)
+        self.b_T = dolfinx.fem.petsc.create_vector(self.S)
 
         ksp_T = PETSc.KSP().create(mesh.comm)
         ksp_T.setOperators(self.A_T)
@@ -543,5 +546,5 @@ class Heat:
         dolfinx.fem.petsc.set_bc(self.b_T, self.bcs_T)
 
     def solve_temperature_system(self, Th):
-        self.ksp_T.solve(self.b_T, Th.vector)
+        self.ksp_T.solve(self.b_T, Th.x.petsc_vec)
         Th.x.scatter_forward()

@@ -3,7 +3,7 @@ from dolfinx.fem import petsc
 from mpi4py import MPI
 from petsc4py import PETSc
 import numpy as np
-from scipy.special import sph_harm
+from scipy.special import sph_harm_y
 import ufl
 from ufl import (
     dot, inner, outer, div, grad,
@@ -31,9 +31,9 @@ def run_mantle_convection():
     ds = ufl.ds(subdomain_data=mt, metadata=metadata)
 
     # Function space for the velocity, pressure and temperature
-    V = fem.VectorFunctionSpace(msh, ("CG", k))
-    Q = fem.FunctionSpace(msh, ("CG", k-1))
-    S = fem.FunctionSpace(msh, ("CG", k))
+    V = fem.functionspace(msh, ("Lagrange", k, (msh.geometry.dim,)))
+    Q = fem.functionspace(msh, ("Lagrange", k-1))
+    S = fem.functionspace(msh, ("Lagrange", k))
 
 
     total_dofs = lambda V: msh.comm.allreduce(
@@ -54,13 +54,15 @@ def run_mantle_convection():
     delta_t = fem.Constant(msh, PETSc.ScalarType(1e-3))
 
     # Assemble cell measure into piecewise constant space
-    h = fem.Function(fem.FunctionSpace(msh, ("DG", 0)))
-    h.vector.array[:] = cpp.mesh.h(
+    h = fem.Function(fem.functionspace(msh, ("DG", 0)))
+    num_cells_local = msh.topology.index_map(msh.topology.dim).size_local
+    h.x.array[:num_cells_local] = cpp.mesh.h(
         msh._cpp_object, msh.topology.dim, np.arange(
-            msh.topology.index_map(msh.topology.dim).size_local, dtype=np.int32))
+            num_cells_local, dtype=np.int32))
+    h.x.scatter_forward()
 
     # Compute the smallest cell size to estimate CFL criterion
-    hmin = h.vector.min()[1]
+    hmin = h.x.petsc_vec.min()[1]
 
     # Free slip Stokes formulation with interior penalty parameter, alpha
     n = FacetNormal(msh)
@@ -76,8 +78,8 @@ def run_mantle_convection():
 
     # UFL formulation of radial direction of gravity
     x_ufl = ufl.SpatialCoordinate(msh)
-    theta = ufl.atan_2(ufl.sqrt(x_ufl[0]**2 + x_ufl[1]**2), x_ufl[2])
-    phi = ufl.atan_2(x_ufl[1], x_ufl[0])
+    theta = ufl.atan2(ufl.sqrt(x_ufl[0]**2 + x_ufl[1]**2), x_ufl[2])
+    phi = ufl.atan2(x_ufl[1], x_ufl[0])
     g_hat = -ufl.as_vector((
             ufl.sin(theta) * ufl.cos(phi),
             ufl.sin(theta) * ufl.sin(phi),
@@ -93,15 +95,16 @@ def run_mantle_convection():
                   [a_10, None]])
     L = fem.form([L_0, L_1])
 
-    # Assemble Stokes system
-    A = fem.petsc.assemble_matrix_block(a)
+    # Assemble Stokes system. There are no strongly enforced BCs.
+    A = fem.petsc.assemble_matrix(a, kind="mpi")
     A.assemble()
-    b = fem.petsc.assemble_vector_block(L, a)
+    b = fem.petsc.assemble_vector(L, kind="mpi")
+    b.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
 
     # Stokes preconditioner
     p_form = fem.form([[a_00, a_01],
                        [a_10, - mu**-1 * inner(p, q) * dx]])
-    P = fem.petsc.assemble_matrix_block(p_form)
+    P = fem.petsc.assemble_matrix(p_form, kind="mpi")
     P.assemble()
 
     # Create index sets
@@ -110,9 +113,9 @@ def run_mantle_convection():
     offset_u = V_map.local_range[0] * V.dofmap.index_map_bs + Q_map.local_range[0]
     offset_p = offset_u + V_map.size_local * V.dofmap.index_map_bs
     is_u = PETSc.IS().createStride(V_map.size_local * V.dofmap.index_map_bs,
-                                   offset_u, 1, comm=PETSc.COMM_SELF)
+                                   offset_u, 1, comm=msh.comm)
     is_p = PETSc.IS().createStride(Q_map.size_local,
-                                   offset_p, 1, comm=PETSc.COMM_SELF)
+                                   offset_p, 1, comm=msh.comm)
 
     # Create KSP solver
     ksp = PETSc.KSP().create(msh.comm)
@@ -152,12 +155,9 @@ def run_mantle_convection():
 
 
     # Solution vector split over blocks
-    x = A.createVecRight()
-    offset = V.dofmap.index_map.size_local * V.dofmap.index_map_bs
-    u_h.x.array[:offset] = x.array_r[:offset]
-    u_h.x.scatter_forward()
-    p_h.x.array[:(len(x.array_r) - offset)] = x.array_r[offset:]
-    p_h.x.scatter_forward()
+    x = fem.petsc.create_vector([V, Q], kind="mpi")
+    x.zeroEntries()
+    fem.petsc.assign(x, [u_h, p_h])
     p_h.x.array[:] -= domain_average(msh, p_h)
 
     # Write initial condition to file
@@ -192,7 +192,7 @@ def run_mantle_convection():
         r = np.sqrt(np.sum(x**2, axis=0))
         theta = np.arccos(x[2]/r)     # colatitude
         phi = np.arctan2(x[1], x[0])  # longitude
-        p_lm = sph_harm(m, l, 0.0, theta).real
+        p_lm = sph_harm_y(l, m, theta, 0.0).real
 
         radial = r0 * (r - r1) / (r * (r0 - r1))
         azimuthal = (eps_c * np.cos(m * phi) + eps_s * np.sin(m * phi))
@@ -206,7 +206,7 @@ def run_mantle_convection():
     a_T = fem.form(a_T)
     L_T = fem.form(L_T)
     A_T = fem.petsc.create_matrix(a_T)
-    b_T = fem.petsc.create_vector(L_T)
+    b_T = fem.petsc.create_vector(S)
     ksp_T.setOperators(A_T)
 
     # Functional of interest: Nusselt number
@@ -233,7 +233,7 @@ def run_mantle_convection():
 
     # Parameters used for CFL criterion estimate
     u_spd_expr = fem.Expression(
-        ufl.sqrt(u_h**2), u_spd.function_space.element.interpolation_points())
+        ufl.sqrt(u_h**2), u_spd.function_space.element.interpolation_points)
 
     writer = io.VTXWriter(msh.comm, "output_T.bp", T_n)
 
@@ -244,7 +244,9 @@ def run_mantle_convection():
 
         with b.localForm() as b_loc:
             b_loc.set(0)
-        fem.petsc.assemble_vector_block(b, L, a)
+        fem.petsc.assemble_vector(b, L)
+        b.ghostUpdate(addv=PETSc.InsertMode.ADD,
+                      mode=PETSc.ScatterMode.REVERSE)
 
         # The Stokes operator need only be constructed once
         if n > 0:
@@ -252,15 +254,14 @@ def run_mantle_convection():
 
         # Compute and scatter Stokes solution
         ksp.solve(b, x)
-        u_h.x.array[:offset] = x.array_r[:offset]
-        u_h.x.scatter_forward()
-        p_h.x.array[:(len(x.array_r) - offset)] = x.array_r[offset:]
-        p_h.x.scatter_forward()
+        x.ghostUpdate(addv=PETSc.InsertMode.INSERT,
+                      mode=PETSc.ScatterMode.FORWARD)
+        fem.petsc.assign(x, [u_h, p_h])
         p_h.x.array[:] -= domain_average(msh, p_h)
 
         # Update dt according to CFL criterion estimate
         u_spd.interpolate(u_spd_expr)
-        delta_t.value = (c_cfl := 2.0) * hmin / u_spd.vector.max()[1]
+        delta_t.value = (c_cfl := 2.0) * hmin / u_spd.x.petsc_vec.max()[1]
 
         # Compute heat equation solution
         A_T.zeroEntries()
@@ -270,11 +271,11 @@ def run_mantle_convection():
         with b_T.localForm() as b_T_loc:
             b_T_loc.set(0)
         fem.petsc.assemble_vector(b_T, L_T)
-        fem.apply_lifting(b_T, [a_T], bcs=[bcs_T])
+        fem.petsc.apply_lifting(b_T, [a_T], bcs=[bcs_T])
         b_T.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
-        fem.set_bc(b_T, bcs_T)
+        fem.petsc.set_bc(b_T, bcs_T)
 
-        ksp_T.solve(b_T, T_n.vector)
+        ksp_T.solve(b_T, T_n.x.petsc_vec)
         T_n.x.scatter_forward()
 
         Nu_t, Nu_b = compute_nusselt()

@@ -8,13 +8,10 @@ import h5py
 
 comm = MPI.COMM_WORLD
 
-with adios2.open("../temperature.bp", "r", MPI.COMM_SELF) as fh:
-	for fstep in fh:
-		step_vars = fstep.available_variables()
-
-		T = fstep.read("T")
-		topo = fstep.read("connectivity")
-		x = fstep.read("geometry")
+with adios2.FileReader("../temperature.bp") as fh:
+	T = fh.read("T")
+	topo = fh.read("connectivity")
+	x = fh.read("geometry")
 
 with h5py.File("../subduction_zone.h5", "r") as fi:
 	facets = fi["MeshTags"]["zone_facets"]["topology"][:]
